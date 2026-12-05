@@ -109,10 +109,15 @@
     // on mid-range strings (D3) without changing the reporting floor.
     const maxLag = Math.min(Math.floor(n / 2), Math.ceil(sampleRate / Math.min(minF, 45)));
     const nsdf = new Float32Array(maxLag + 2);
-    for (let tau = 0; tau <= maxLag + 1; tau++) {
-      let acf = 0, m = 0;
-      for (let i = 0; i < n - tau; i++) { const a = x[i], b = x[i + tau]; acf += a * b; m += a * a + b * b; }
-      nsdf[tau] = m > 0 ? 2 * acf / m : 0;
+    let m = 2 * ss;
+    nsdf[0] = m > 0 ? 1 : 0;
+    for (let tau = 1; tau <= maxLag + 1; tau++) {
+      const a = x[n - tau], b = x[tau - 1];
+      m -= a * a + b * b;
+      let acf = 0;
+      const limit = n - tau;
+      for (let i = 0; i < limit; i++) acf += x[i] * x[i + tau];
+      nsdf[tau] = m > 1e-15 ? (2 * acf) / m : 0;
     }
     const peaks = []; let tau = 1;
     while (tau < maxLag && nsdf[tau] > 0) tau++;
@@ -449,6 +454,12 @@
     }
     document.querySelectorAll('.chip.string').forEach((b, j) => b.setAttribute('aria-pressed', String(j === i)));
   }
+  function updateChromaLabel() {
+    const play = $('play-chroma');
+    if (!play) return;
+    const n = noteFromFreq(midiToFreq(shownMidi != null ? shownMidi : 69, a4), a4);
+    play.setAttribute('aria-label', 'Play ' + n.name + n.oct + ' reference');
+  }
   function setA4(v) {
     a4 = clampA4(Math.round(Number(v)));
     store.set('a4', a4);
@@ -456,6 +467,7 @@
     $('a4-val').textContent = String(a4);
     $('a4-pill').textContent = 'A4 ' + a4 + ' Hz';
     paintTargets();
+    updateChromaLabel();
   }
   function setTuning(id) {
     tuningId = TUNINGS[id] ? id : 'standard';
@@ -480,10 +492,11 @@
     $('hint').textContent = mode === 'chromatic'
       ? 'Every pitch, any octave. Green lock is within ±3¢.'
       : 'Green lock is within ±3¢. Pluck all six strings for the sweep.';
+    if (mode === 'chromatic') updateChromaLabel();
     smoother.reset();
   }
 
-  let angle = 0, vel = 0, target = 0, lastT = 0, lastHit = 0, idleShown = false, holdUi = false;
+  let angle = 0, vel = 0, target = 0, lastT = 0, lastHit = 0, idleShown = false, holdUi = false, lastPaintedAngle = null;
   function animate(t) {
     const dt = Math.min(0.05, (t - lastT) / 1000 || 0.016); lastT = t;
     if (reducedMotion) { angle = target; vel = 0; }
@@ -492,7 +505,10 @@
       vel += (kS * (target - angle) - damp * vel) * dt;
       angle += vel * dt;
     }
-    $('needle').setAttribute('transform', 'rotate(' + angle.toFixed(2) + ' ' + CX + ' ' + CY + ')');
+    if (lastPaintedAngle == null || Math.abs(angle - lastPaintedAngle) >= 0.01) {
+      $('needle').setAttribute('transform', 'rotate(' + angle.toFixed(2) + ' ' + CX + ' ' + CY + ')');
+      lastPaintedAngle = angle;
+    }
     const now = performance.now();
     if (!holdUi && now >= suppressUntil && now - lastHit > 1400 && !idleShown) {
       target = 0; smoother.reset(); idle();
@@ -612,9 +628,10 @@
       return;
     }
     const auto = lock == null;
-    const idx = auto ? nearestString(freq, a4, tuningId).index : lock;
-    const s = stringsFor(a4, tuningId)[idx];
-    const cents = auto ? nearestString(freq, a4, tuningId).cents : centsToString(freq, idx, a4, tuningId);
+    const hit = auto ? nearestString(freq, a4, tuningId) : null;
+    const idx = auto ? hit.index : lock;
+    const s = auto ? hit.string : stringsFor(a4, tuningId)[idx];
+    const cents = auto ? hit.cents : centsToString(freq, idx, a4, tuningId);
     shownMidi = s.midi;
     applyReading(s.name, s.oct, cents, freq, idx);
     feedSweep(idx, cents);
@@ -694,6 +711,7 @@
       src.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
       src.start();
       activeTone = src;
+      src.onended = () => { if (activeTone === src) activeTone = null; };
       const info = label || noteFromFreq(freq, a4);
       const s = { name: info.name, oct: info.oct, f: freq, midi: info.midi };
       shownMidi = info.midi != null ? info.midi : shownMidi;
@@ -716,18 +734,26 @@
 
   const smoother = createSmoother();
   const tracker = createTracker();
-  let running = false, noiseFloor = null;
+  let running = false, starting = false, noiseFloor = null;
+  let activeStream = null, pollTimer = 0, activeSource = null, activeFilter = null, activeAnalyser = null;
+  let modalOpener = null;
 
   function showModal(id) {
     const el = $(id);
     if (!el) return;
+    modalOpener = document.activeElement;
     el.hidden = false;
     const focus = el.querySelector('[data-autofocus], button, a');
     if (focus && focus.focus) focus.focus();
   }
-  function hideModal(id) {
+  function hideModal(id, restoreFocus) {
     const el = $(id);
-    if (el) el.hidden = true;
+    if (!el || el.hidden) return;
+    el.hidden = true;
+    if (restoreFocus && modalOpener && typeof modalOpener.focus === 'function') {
+      modalOpener.focus();
+    }
+    modalOpener = null;
   }
   function disclosureAccepted() {
     return store.get('micDisclosure', '') === 'accepted';
@@ -797,7 +823,43 @@
       });
     }
   }
+  function stopListening(statusText) {
+    clearInterval(pollTimer);
+    pollTimer = 0;
+    if (activeSource && activeSource.disconnect) { try { activeSource.disconnect(); } catch (e) {} }
+    if (activeFilter && activeFilter.disconnect) { try { activeFilter.disconnect(); } catch (e) {} }
+    if (activeAnalyser && activeAnalyser.disconnect) { try { activeAnalyser.disconnect(); } catch (e) {} }
+    activeSource = null; activeFilter = null; activeAnalyser = null;
+    if (activeStream && typeof activeStream.getTracks === 'function') {
+      activeStream.getTracks().forEach(tr => { try { tr.stop(); } catch (e) {} });
+    }
+    activeStream = null;
+    running = false;
+    starting = false;
+    holdUi = false;
+    noiseFloor = null;
+    tracker.reset();
+    smoother.reset();
+    paintLevel(0);
+    target = 0;
+    const btn = $('start');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Start tuner';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.setAttribute('aria-label', 'Start tuner');
+      btn.classList.remove('on');
+    }
+    if (statusText != null) $('status').textContent = statusText;
+    idle();
+  }
+
   async function start() {
+    if (running) {
+      stopListening('');
+      return;
+    }
+    if (starting) return;
     if (!disclosureAccepted()) {
       showModal('mic-disclosure');
       return;
@@ -805,7 +867,10 @@
     await beginListening();
   }
   async function beginListening() {
+    if (running || starting) return;
+    starting = true;
     const btn = $('start');
+    let stream = null;
     try {
       btn.disabled = true; btn.textContent = 'Starting…';
       if (root.TunaNative && typeof root.TunaNative.ensureRecordAudio === 'function') {
@@ -819,8 +884,20 @@
       // Resume in the click turn so iOS will actually start the audio graph.
       const ctx = getAudio();
       const resumed = ctx.resume ? ctx.resume() : Promise.resolve();
-      const stream = await openMic();
+      stream = await openMic();
       await resumed;
+      activeStream = stream;
+      if (typeof stream.getTracks === 'function') {
+        stream.getTracks().forEach(tr => {
+          if (tr && typeof tr.addEventListener === 'function') {
+            tr.addEventListener('ended', () => {
+              if (activeStream === stream && running) {
+                stopListening('Microphone disconnected. Tap Start tuner to reconnect.');
+              }
+            });
+          }
+        });
+      }
       const src = ctx.createMediaStreamSource(stream);
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
@@ -830,17 +907,20 @@
       an.fftSize = ctx.sampleRate >= 64000 ? 8192 : 4096;
       an.smoothingTimeConstant = 0; // default 0.8 smears the pluck across frames
       src.connect(hp); hp.connect(an);
+      activeSource = src; activeFilter = hp; activeAnalyser = an;
       const buf = new Float32Array(an.fftSize);
       running = true;
+      starting = false;
+      btn.disabled = false;
       btn.textContent = 'Listening';
+      btn.setAttribute('aria-pressed', 'true');
+      btn.setAttribute('aria-label', 'Stop tuner');
       btn.classList.add('on');
       $('status').textContent = '';
       idle();
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden) ctx.suspend(); else ctx.resume();
-      });
-      setInterval(() => {
-        if (document.hidden) return;
+      clearInterval(pollTimer);
+      pollTimer = setInterval(() => {
+        if (!running || document.hidden) return;
         an.getFloatTimeDomainData(buf);
         if (performance.now() < suppressUntil) return;
         const rms = signalRms(buf);
@@ -864,7 +944,15 @@
         }
       }, 32);
     } catch (e) {
+      starting = false;
+      if (stream && typeof stream.getTracks === 'function') {
+        stream.getTracks().forEach(tr => { try { tr.stop(); } catch (err) {} });
+      }
+      activeStream = null;
       btn.disabled = false; btn.textContent = 'Start tuner';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.setAttribute('aria-label', 'Start tuner');
+      btn.classList.remove('on');
       $('status').textContent = micAccessMessage(e);
     }
   }
@@ -897,18 +985,18 @@
     const cancelMic = $('mic-disclosure-cancel');
     if (acceptMic) acceptMic.addEventListener('click', () => {
       store.set('micDisclosure', 'accepted');
-      hideModal('mic-disclosure');
+      hideModal('mic-disclosure', false);
       start();
     });
     if (cancelMic) cancelMic.addEventListener('click', () => {
-      hideModal('mic-disclosure');
+      hideModal('mic-disclosure', false);
       const startBtn = $('start');
       if (startBtn && startBtn.focus) startBtn.focus();
     });
     const tipBtn = $('tip');
     if (tipBtn) tipBtn.addEventListener('click', () => { syncTipModal(); showModal('tip-modal'); });
     const tipClose = $('tip-close');
-    if (tipClose) tipClose.addEventListener('click', () => hideModal('tip-modal'));
+    if (tipClose) tipClose.addEventListener('click', () => hideModal('tip-modal', true));
     const tipOpen = $('tip-open');
     if (tipOpen) tipOpen.addEventListener('click', e => {
       const url = resolveTipJarUrl(root.TIP_JAR_URL);
@@ -916,17 +1004,31 @@
       if (!url) return;
       openExternal(url);
     });
+    const settings = document.querySelector('details.settings');
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
       const mic = $('mic-disclosure');
       const tip = $('tip-modal');
-      if (mic && !mic.hidden) hideModal('mic-disclosure');
-      else if (tip && !tip.hidden) hideModal('tip-modal');
+      if (mic && !mic.hidden) hideModal('mic-disclosure', true);
+      else if (tip && !tip.hidden) hideModal('tip-modal', true);
+      else if (settings && settings.open) {
+        settings.open = false;
+        const summary = settings.querySelector('summary');
+        if (summary && summary.focus) summary.focus();
+      }
+    });
+    document.addEventListener('click', e => {
+      if (settings && settings.open && !settings.contains(e.target)) settings.open = false;
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!audioCtx || !running) return;
+      if (document.hidden) audioCtx.suspend().catch(() => {});
+      else audioCtx.resume().catch(() => {});
     });
     ['mic-disclosure', 'tip-modal'].forEach(id => {
       const el = $(id);
       if (!el) return;
-      el.addEventListener('click', e => { if (e.target === el) hideModal(id); });
+      el.addEventListener('click', e => { if (e.target === el) hideModal(id, true); });
     });
     $('a4').addEventListener('input', e => setA4(e.target.value));
     $('a4-down').addEventListener('click', () => setA4(a4 - 1));

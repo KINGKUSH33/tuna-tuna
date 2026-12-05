@@ -29,7 +29,7 @@ for (const file of packed) {
   const out = fs.readFileSync(path.join(root, 'www', file));
   check('www/' + file + ' matches source', src.equals(out));
 }
-check('www is gitignored', /(^|\n)www\/(\n|$)/.test(read('.gitignore')));
+check('www is gitignored', /(^|\r?\n)www\/(\r?\n|$)/.test(read('.gitignore')));
 
 const cap = JSON.parse(read('capacitor.config.json'));
 check('capacitor app id', cap.appId === 'com.kingkush33.tunatuna');
@@ -48,6 +48,18 @@ check('minSdk 24', /minSdk(Version)?\s*=\s*24/.test(gradle));
 check('versionName 3.1.0', /versionName\s+"3\.1\.0"/.test(gradle));
 check('versionCode set', /versionCode\s+30100/.test(gradle));
 
+const rootGradle = read('android/build.gradle');
+check('root gradle uses layout.buildDirectory',
+  rootGradle.includes('layout.buildDirectory') && !rootGradle.includes('rootProject.buildDir'));
+check('app gradle uses androidResources and optimize proguard',
+  gradle.includes('androidResources') &&
+  !gradle.includes('aaptOptions') &&
+  gradle.includes('proguard-android-optimize.txt'));
+const proguard = read('android/app/proguard-rules.pro');
+check('proguard keeps JavascriptInterface', proguard.includes('JavascriptInterface'));
+const instTest = read('android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java');
+check('instrumented test checks app id', instTest.includes('com.kingkush33.tunatuna'));
+
 const manifest = read('android/app/src/main/AndroidManifest.xml');
 check('RECORD_AUDIO permission', manifest.includes('android.permission.RECORD_AUDIO'));
 check('microphone feature is optional',
@@ -55,6 +67,10 @@ check('microphone feature is optional',
 
 const activity = read('android/app/src/main/java/com/kingkush33/tunatuna/MainActivity.java');
 check('webview permission request', activity.includes('onPermissionRequest'));
+check('webview permission cancel & origin guard',
+  activity.includes('onPermissionRequestCanceled') && activity.includes('isTrustedOrigin'));
+check('edge-to-edge window insets',
+  activity.includes('WindowCompat.setDecorFitsSystemWindows') && activity.includes('WindowInsetsCompat'));
 check('runtime record permission', activity.includes('ActivityCompat.requestPermissions') && activity.includes('RECORD_AUDIO'));
 check('external view intent', activity.includes('Intent.ACTION_VIEW'));
 

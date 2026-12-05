@@ -177,7 +177,9 @@ body.intune .chip.active{border-color:var(--led);color:var(--led);box-shadow:ins
 
 .primary,.ghost{min-height:52px;border-radius:14px;font:700 13px var(--mono);letter-spacing:.16em;text-transform:uppercase;cursor:pointer;touch-action:manipulation}
 .primary{border:0;color:#04150c;background:linear-gradient(180deg,#6af0a6,#2fc87a);box-shadow:0 10px 28px #2fc87a40}
-.primary.on,.primary:disabled{background:transparent;color:var(--led);border:1px solid #3ee58a77;box-shadow:none;cursor:default}
+.primary.on,.primary:disabled{background:transparent;color:var(--led);border:1px solid #3ee58a77;box-shadow:none}
+.primary:disabled{cursor:default}
+.primary.on{cursor:pointer}
 .primary.on::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--led);margin-right:10px;vertical-align:1px;animation:pulse 1.4s ease-in-out infinite}
 .ghost{background:transparent;color:var(--steel);border:1px solid var(--line)}
 .hint{font:12px/1.5 var(--mono);color:var(--dim);text-align:center}

@@ -13,7 +13,12 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
 import androidx.core.splashscreen.SplashScreen;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
@@ -25,6 +30,8 @@ import com.getcapacitor.BridgeWebChromeClient;
 public class MainActivity extends BridgeActivity {
     static final int REQ_RECORD_AUDIO = 44100;
 
+    private static final int BG_COLOR = 0xFF07080B;
+
     private PermissionRequest pendingWebPermission;
     private boolean micRequestInFlight;
     private boolean reportMicToPage;
@@ -32,16 +39,45 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         SplashScreen.installSplashScreen(this);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         super.onCreate(savedInstanceState);
+        WindowInsetsControllerCompat insetsController =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsController != null) {
+            insetsController.setAppearanceLightStatusBars(false);
+            insetsController.setAppearanceLightNavigationBars(false);
+        }
         if (bridge == null || bridge.getWebView() == null) return;
         WebView webView = bridge.getWebView();
+        webView.setBackgroundColor(BG_COLOR);
+        ViewCompat.setOnApplyWindowInsetsListener(webView, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+        ViewCompat.requestApplyInsets(webView);
         webView.setWebChromeClient(new TunaChromeClient(bridge, this));
         webView.getSettings().setSupportMultipleWindows(true);
         webView.addJavascriptInterface(new TunaNative(this), "TunaNative");
     }
 
+    @Override
+    public void onDestroy() {
+        if (pendingWebPermission != null) {
+            pendingWebPermission.deny();
+            pendingWebPermission = null;
+        }
+        super.onDestroy();
+    }
+
     void requestRecordAudio(PermissionRequest webRequest, boolean reportToPage) {
-        if (webRequest != null) pendingWebPermission = webRequest;
+        if (webRequest != null) {
+            if (pendingWebPermission != null && pendingWebPermission != webRequest) {
+                pendingWebPermission.deny();
+            }
+            pendingWebPermission = webRequest;
+        }
         if (reportToPage) reportMicToPage = true;
         if (hasRecordAudio()) {
             finishRecordAudio(true);
@@ -50,6 +86,23 @@ public class MainActivity extends BridgeActivity {
         if (micRequestInFlight) return;
         micRequestInFlight = true;
         ActivityCompat.requestPermissions(this, new String[] { Manifest.permission.RECORD_AUDIO }, REQ_RECORD_AUDIO);
+    }
+
+    void cancelPendingWebPermission(PermissionRequest request) {
+        if (request != null && request == pendingWebPermission) {
+            pendingWebPermission = null;
+        }
+    }
+
+    static boolean isTrustedOrigin(Uri origin) {
+        if (origin == null) return false;
+        String host = origin.getHost();
+        if (host == null) return false;
+        if (!"localhost".equalsIgnoreCase(host) && !"127.0.0.1".equals(host)) return false;
+        String scheme = origin.getScheme();
+        return "https".equalsIgnoreCase(scheme)
+                || "http".equalsIgnoreCase(scheme)
+                || "capacitor".equalsIgnoreCase(scheme);
     }
 
     private boolean hasRecordAudio() {
@@ -154,11 +207,22 @@ public class MainActivity extends BridgeActivity {
                 super.onPermissionRequest(request);
                 return;
             }
+            if (!isTrustedOrigin(request.getOrigin())) {
+                request.deny();
+                return;
+            }
             activity.requestRecordAudio(request, false);
         }
 
         @Override
+        public void onPermissionRequestCanceled(PermissionRequest request) {
+            activity.cancelPendingWebPermission(request);
+            super.onPermissionRequestCanceled(request);
+        }
+
+        @Override
         public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+            if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) return false;
             WebView probe = new WebView(view.getContext());
             probe.setWebViewClient(new WebViewClient() {
                 @Override
